@@ -1,0 +1,5 @@
+interface:
+  display_name: "Refactor plan"
+  short_description: "Plan a staged refactor for weaker models to execute"
+policy:
+  allow_implicit_invocation: false

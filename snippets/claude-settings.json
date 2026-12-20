@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3 scripts/ai/check.py:*)",
+      "Bash(python3 scripts/ai/ratchet.py:*)",
+      "Bash(python3 scripts/ai/scope_guard.py:*)",
+      "Bash(python3 scripts/ai/plan_lint.py:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git grep:*)"
+    ],
+    "ask": [
+      "Bash(git push:*)",
+      "Bash(kubectl:*)",
+      "Bash(helm:*)",
+      "Bash(alembic:*)"
+    ],
+    "deny": [
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Read(**/secrets/**)",
+      "Read(**/*kubeconfig*)",
+      "Edit(**/.ai/baseline.json)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/ai/check.py\" --hook claude",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}

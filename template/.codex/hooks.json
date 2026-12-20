@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/ai/check.py\" --hook codex",
+            "timeout": 600,
+            "statusMessage": "Running the AI quality gate"
+          }
+        ]
+      }
+    ]
+  }
+}

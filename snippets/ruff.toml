@@ -1,0 +1,40 @@
+# Merge into the repository's ruff configuration: [tool.ruff] in pyproject.toml (the tables below then
+# become [tool.ruff.lint], [tool.ruff.lint.per-file-ignores] and [tool.ruff.lint.flake8-bugbear]) or ruff.toml.
+# Keep the repository's own line-length and target-version.
+# Complexity, function size and argument counts are not configured here: scripts/ai/ratchet.py measures them.
+
+[lint]
+select = [
+  "E", "W", "F",  # pycodestyle and pyflakes: errors, unused imports and variables
+  "I",            # import order
+  "B",            # bugbear: likely bugs
+  "C4",           # unnecessary comprehensions and calls
+  "SIM",          # code that can be simpler
+  "RET",          # needless returns, else after return
+  "PIE",          # unnecessary statements
+  "ERA",          # commented-out code
+  "T20",          # print statements
+  "ARG",          # unused arguments
+  "BLE",          # blind `except Exception`
+  "TRY",          # try/except anti-patterns, such as a try that only re-raises
+  "UP",           # outdated syntax for the target Python version
+  "ASYNC",        # blocking calls inside async functions
+  "FAST",         # FastAPI-specific mistakes
+]
+ignore = [
+  "E501",    # line length is the formatter's job
+  "TRY003",  # long messages in exceptions are fine
+  "TRY300",  # do not force try/else blocks
+  "TRY301",  # do not force extra functions around raise
+]
+
+[lint.per-file-ignores]
+"**/tests/**" = ["ARG"]  # pytest fixtures are often unused arguments
+"scripts/**" = ["T20"]  # command-line scripts print their results
+
+[lint.flake8-bugbear]
+# FastAPI's dependency markers are safe as default argument values.
+extend-immutable-calls = [
+  "fastapi.Depends", "fastapi.Query", "fastapi.Path", "fastapi.Body", "fastapi.Header",
+  "fastapi.Cookie", "fastapi.Form", "fastapi.File", "fastapi.Security",
+]

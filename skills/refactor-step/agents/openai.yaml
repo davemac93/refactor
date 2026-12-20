@@ -1,0 +1,5 @@
+interface:
+  display_name: "Refactor step"
+  short_description: "Execute exactly one task of a refactor plan, verify it and commit"
+policy:
+  allow_implicit_invocation: false
