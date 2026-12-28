@@ -259,6 +259,16 @@ class GateTest(unittest.TestCase):
         self.write(".ai/config.ini", framework.FILES[".ai/config.ini"].replace("exclude = scripts/ai_check.py,", "exclude ="))
         self.assertIn("over_limits=0", self.gate("report", "scripts").stdout)
 
+    def test_examples_pass_the_gate(self) -> None:
+        self.write(".ai/config.ini", framework.FILES[".ai/config.ini"])
+        blocks = framework.FILES["docs/ai/examples.md"].split("```python\n# ")[1:]
+        self.assertGreater(len(blocks), 10)
+        for block in blocks:
+            path, code = block.split("```")[0].split("\n", 1)
+            compile(code, path, "exec")
+            self.write(f"examples/{path}", code)
+        self.assertIn("over_limits=0", self.gate("report", "examples").stdout)
+
     def test_agent_files_stay_short(self) -> None:
         self.assertLessEqual(len(framework.FILES["AGENTS.md"].splitlines()), 100)
         for name, text in framework.SKILLS.items():

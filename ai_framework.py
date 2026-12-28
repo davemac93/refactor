@@ -744,6 +744,9 @@ FRAMEWORK below is the path of this file (ai_framework.py).
            "fastapi.Header","fastapi.Cookie","fastapi.Form","fastapi.File","fastapi.Security"]
    - types: the repository's type checker, only if it passes today. Otherwise leave it empty.
    - AGENTS.md and docs/ai/project.md: replace every <placeholder> with verified facts.
+   - docs/ai/examples.md: compare it with the libraries and versions this repository uses (sync or async
+     SQLAlchemy, another driver, Celery or not). Adapt the examples that differ and delete those that do
+     not apply. Do not copy them into the application.
    - Run every command you wrote down. Commit: "chore(ai): add the AI framework".
 
 4. BASELINE
@@ -780,7 +783,7 @@ Instructions for AI coding agents in this repository. Keep this file under 100 l
 
 ## Repository
 
-<One or two sentences: which processes these apps automate and for whom.> Python <version>, FastAPI, PostgreSQL, Redis, deployed on MicroK8s. Apps, data, deployment and the reference code to copy: `docs/ai/project.md`.
+<One or two sentences: which processes these apps automate and for whom.> Python <version>, FastAPI, Celery, PostgreSQL, Redis, deployed on MicroK8s. Apps, data, deployment and the reference code to copy: `docs/ai/project.md`.
 
 ## Commands
 
@@ -793,7 +796,7 @@ Instructions for AI coding agents in this repository. Keep this file under 100 l
 
 1. Make the minimal change that solves the task. Do not add tests, docs, comments, type annotations, error handling, logging or refactoring the task did not ask for.
 2. Prefer deleting and reusing code to adding code. No new base class, interface, factory, manager, wrapper or helper module unless three places need it now.
-3. Copy the patterns of the reference code named in `docs/ai/project.md`. Do not invent new structure.
+3. Copy the patterns of the reference code named in `docs/ai/project.md`; while that table is empty, copy `docs/ai/examples.md`. Do not invent new structure.
 4. Add a test only for behavior the task adds, or one test that reproduces the bug you fix. Never edit an existing test to make it pass.
 5. Before you write code, read `docs/ai/rules.md`. Report results in numbers, not adjectives.
 
@@ -804,9 +807,9 @@ Instructions for AI coding agents in this repository. Keep this file under 100 l
 - Ask first: adding or upgrading a dependency; changing migrations, manifests, CI, auth, `.ai/` or `scripts/ai_check.py`; running `kubectl`, `helm` or migrations, even against DEV.
 - Never: read, print or commit secrets; touch production; push to the default branch; edit `.ai/baseline.json` by hand; loosen a limit or disable a check to make it pass.
 
-## Refactoring
+## Skills
 
-Use the skills: `refactor-plan` (strongest model; plans, never edits code), `refactor-step` (executes exactly one task of a plan), `simplify-review` (lists code that can be deleted). Plans live in `docs/refactor/`.
+Use `implement` for every feature or bug fix that is more than a few lines. For refactoring use `refactor-plan` (strongest model; plans, never edits code), `refactor-step` (executes exactly one task of a plan), `simplify-review` (lists code that can be deleted). Plans live in `docs/refactor/`.
 '''
 
 FILES["CLAUDE.md"] = "@AGENTS.md\n"
@@ -867,7 +870,14 @@ def create_invoice(payload: InvoiceCreate, session: SessionDep) -> Invoice:
 
 - SQL lives in the app's `queries.py` or next to the one service function that uses it. Bind parameters; never build SQL with f-strings.
 - No queries in loops. Paginate or stream large results.
-- Redis only for state shared between replicas (cache, locks, rate limits, queues). Every key starts with the app name and has a TTL. Add a cache only for a measured slow path.
+- Redis only for the Celery broker and state shared between replicas (cache, locks, rate limits, queues). Every key starts with the app name and has a TTL. Add a cache only for a measured slow path.
+
+## Celery
+
+- A task is thin: it opens a session and calls a plain function. It takes ids, never objects.
+- Enqueue only after the commit. Every task may run twice and every message may get lost: make tasks idempotent, and let a periodic task pick up what was missed.
+- Retry only errors that can pass by themselves, with backoff and a limit. Every task has a time limit, shorter than the broker's visibility timeout.
+- Exactly one replica runs `celery beat`.
 
 ## Errors, settings, comments, tests
 
@@ -912,7 +922,7 @@ Facts verified in the code; UNKNOWN where the code does not tell. Update it in t
 
 ## Reference code
 
-Agents copy these files. Empty until the first refactor finishes; until then follow `docs/ai/rules.md`.
+Agents copy these files. Empty until the first refactor finishes; until then they copy `docs/ai/examples.md`.
 
 | Concern | File to copy |
 |---|---|
@@ -920,12 +930,558 @@ Agents copy these files. Empty until the first refactor finishes; until then fol
 | Business logic | |
 | Database access | |
 | Settings | |
-| Background job | |
+| Celery task | |
 | Tests | |
 
 ## Known debt
 
 - <One line per known problem or deviation from `rules.md`, with its path.>
+'''
+
+FILES["docs/ai/examples.md"] = r'''
+# Example code
+
+One small app, `invoices`, written the way we want all code to look: Python 3.10+, FastAPI, SQLAlchemy 2, Celery, Redis. Copy the shape, not the domain. As soon as `docs/ai/project.md` names reference code from this repository, follow that and delete this file.
+
+What makes it good: every module holds one thing, functions take what they need, nothing is caught that cannot be handled, and every failure (duplicate request, lost message, second worker, dead ERP) has one obvious place where it is dealt with.
+
+## Settings and database
+
+```python
+# invoices/settings.py
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="INVOICES_")
+
+    database_url: str
+    redis_url: str
+    erp_url: str
+
+
+settings = Settings()
+```
+
+No defaults: a pod with a missing variable fails at start, not at the first request.
+
+```python
+# invoices/db.py
+from collections.abc import Iterator
+from typing import Annotated
+
+from fastapi import Depends
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from invoices.settings import settings
+
+engine = create_engine(
+    settings.database_url,
+    pool_size=5,
+    max_overflow=0,  # 5 connections x replicas is the whole budget
+    pool_pre_ping=True,
+    connect_args={"connect_timeout": 5, "options": "-c statement_timeout=10000"},
+)
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+
+def get_session() -> Iterator[Session]:
+    with SessionLocal() as session:
+        yield session
+
+
+SessionDep = Annotated[Session, Depends(get_session)]
+```
+
+## PostgreSQL
+
+```python
+# invoices/models.py
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import DateTime, ForeignKey, Index, Numeric, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    number: Mapped[str] = mapped_column(unique=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    customer: Mapped[Customer] = relationship()
+
+    # Small index for the only query that looks for unsent invoices.
+    __table_args__ = (Index("ix_invoices_unsent", "created_at", postgresql_where=sent_at.is_(None)),)
+```
+
+The database guards the rules (unique, foreign key, not null), so the code does not check them again. Money is `Numeric`, time has a timezone.
+
+```python
+# invoices/queries.py
+from collections.abc import Sequence
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session, joinedload
+
+from invoices.models import Invoice
+from invoices.schemas import InvoiceCreate
+
+
+def insert_invoice(session: Session, payload: InvoiceCreate) -> Invoice | None:
+    """None when the number already exists."""
+    statement = (
+        insert(Invoice)
+        .values(**payload.model_dump())
+        .on_conflict_do_nothing(index_elements=[Invoice.number])
+        .returning(Invoice)
+    )
+    return session.scalar(statement)
+
+
+def list_invoices(session: Session, after_id: int, limit: int) -> Sequence[Invoice]:
+    statement = (
+        select(Invoice)
+        .options(joinedload(Invoice.customer))
+        .where(Invoice.id > after_id)
+        .order_by(Invoice.id)
+        .limit(limit)
+    )
+    return session.scalars(statement).all()
+
+
+def lock_unsent_invoice(session: Session, invoice_id: int) -> Invoice | None:
+    """None when it is already sent, or when another worker is sending it now."""
+    statement = (
+        select(Invoice)
+        .where(Invoice.id == invoice_id, Invoice.sent_at.is_(None))
+        .with_for_update(skip_locked=True)
+    )
+    return session.scalar(statement)
+
+
+def unsent_invoice_ids(session: Session, created_before: datetime, limit: int) -> Sequence[int]:
+    statement = (
+        select(Invoice.id)
+        .where(Invoice.sent_at.is_(None), Invoice.created_at < created_before)
+        .order_by(Invoice.created_at)
+        .limit(limit)
+    )
+    return session.scalars(statement).all()
+
+
+def mark_paid(session: Session, numbers: Sequence[str]) -> None:
+    session.execute(
+        update(Invoice)
+        .where(Invoice.number.in_(numbers), Invoice.paid_at.is_(None))
+        .values(paid_at=func.now())
+    )
+
+
+def total_amount(session: Session, start: datetime, end: datetime) -> Decimal:
+    statement = select(func.coalesce(func.sum(Invoice.amount), 0)).where(
+        Invoice.created_at >= start, Invoice.created_at < end
+    )
+    return session.scalars(statement).one()
+```
+
+- `ON CONFLICT` instead of "select, then insert": two requests at the same moment cannot both win.
+- `joinedload` instead of one query per customer; `id > after_id` instead of `OFFSET`, which gets slower on every page.
+- One `UPDATE` for many rows instead of a loop.
+
+## FastAPI
+
+```python
+# invoices/schemas.py
+from datetime import datetime
+from decimal import Decimal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class InvoiceCreate(BaseModel):
+    number: str = Field(min_length=1, max_length=40)
+    customer_id: int
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+
+
+class CustomerOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+
+
+class InvoiceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    number: str
+    amount: Decimal
+    created_at: datetime
+    sent_at: datetime | None
+    customer: CustomerOut
+```
+
+```python
+# invoices/service.py
+from sqlalchemy.orm import Session
+
+from invoices import queries, tasks
+from invoices.models import Invoice
+from invoices.schemas import InvoiceCreate
+
+
+class DuplicateInvoiceError(Exception):
+    pass
+
+
+def create_invoice(session: Session, payload: InvoiceCreate) -> Invoice:
+    invoice = queries.insert_invoice(session, payload)
+    if invoice is None:
+        raise DuplicateInvoiceError(payload.number)
+    session.commit()
+    # Only after the commit: a fast worker would not find the row before it.
+    tasks.send_invoice.delay(invoice.id)
+    return invoice
+```
+
+```python
+# invoices/router.py
+from collections.abc import Sequence
+from typing import Annotated
+
+from fastapi import APIRouter, Query
+
+from invoices import queries, service
+from invoices.db import SessionDep
+from invoices.models import Invoice
+from invoices.schemas import InvoiceCreate, InvoiceOut
+
+router = APIRouter(prefix="/invoices")
+
+
+@router.post("", response_model=InvoiceOut, status_code=201)
+def create_invoice(payload: InvoiceCreate, session: SessionDep) -> Invoice:
+    return service.create_invoice(session, payload)
+
+
+@router.get("", response_model=list[InvoiceOut])
+def list_invoices(
+    session: SessionDep,
+    after_id: int = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> Sequence[Invoice]:
+    return queries.list_invoices(session, after_id, limit)
+```
+
+```python
+# invoices/main.py
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from invoices.db import SessionDep
+from invoices.router import router
+from invoices.service import DuplicateInvoiceError
+
+app = FastAPI(title="invoices")
+app.include_router(router)
+
+
+@app.exception_handler(DuplicateInvoiceError)
+def duplicate_invoice(_request: Request, error: DuplicateInvoiceError) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": f"invoice {error} already exists"})
+
+
+@app.get("/health/live")
+def live() -> None:
+    """The process answers; the database is not checked on purpose."""
+
+
+@app.get("/health/ready")
+def ready(session: SessionDep) -> None:
+    session.execute(text("SELECT 1"))
+```
+
+- Routes are plain `def` because the database driver is synchronous; FastAPI runs them in threads.
+- A list route that only reads calls the query directly. A service function that only passes the call through would be a useless layer.
+
+## External systems
+
+```python
+# invoices/erp.py
+import httpx
+
+from invoices.models import Invoice
+from invoices.settings import settings
+
+client = httpx.Client(base_url=settings.erp_url, timeout=10)
+
+
+class ErpUnavailableError(Exception):
+    """Worth a retry, unlike a 4xx answer."""
+
+
+def post_invoice(invoice: Invoice) -> None:
+    response = client.post(
+        "/invoices",
+        json={"number": invoice.number, "amount": str(invoice.amount)},
+        headers={"Idempotency-Key": invoice.number},
+    )
+    raise_for_status(response)
+
+
+def fetch_paid_numbers() -> list[str]:
+    response = client.get("/payments/today")
+    raise_for_status(response)
+    return [payment["invoice_number"] for payment in response.json()]
+
+
+def raise_for_status(response: httpx.Response) -> None:
+    if response.is_server_error:
+        raise ErpUnavailableError(f"ERP answered {response.status_code}")
+    response.raise_for_status()
+```
+
+## Celery
+
+```python
+# invoices/celery_app.py
+from celery import Celery
+
+from invoices.settings import settings
+
+celery_app = Celery("invoices", broker=settings.redis_url, include=["invoices.tasks"])
+celery_app.conf.update(
+    task_ignore_result=True,
+    task_acks_late=True,  # a killed pod gives its task back
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
+    task_soft_time_limit=240,
+    task_time_limit=300,
+    # Redis hands out a task again after this time, so it must be longer than any task or countdown.
+    broker_transport_options={"visibility_timeout": 3600},
+    beat_schedule={
+        "requeue-unsent-invoices": {"task": "invoices.tasks.requeue_unsent_invoices", "schedule": 300},
+        "import-payments": {"task": "invoices.tasks.import_payments", "schedule": 3600},
+    },
+)
+```
+
+```python
+# invoices/tasks.py
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+from invoices import delivery, erp, queries
+from invoices.celery_app import celery_app
+from invoices.db import SessionLocal
+from invoices.redis_client import redis_client
+
+RETRY = {
+    "autoretry_for": (httpx.TransportError, erp.ErpUnavailableError),
+    "retry_backoff": 5,
+    "retry_kwargs": {"max_retries": 5},
+}
+
+
+@celery_app.task(**RETRY)
+def send_invoice(invoice_id: int) -> None:
+    with SessionLocal() as session:
+        delivery.send_invoice(session, invoice_id)
+
+
+@celery_app.task
+def requeue_unsent_invoices() -> None:
+    """Catches invoices whose message was lost or whose retries ran out."""
+    created_before = datetime.now(timezone.utc) - timedelta(minutes=10)
+    with SessionLocal() as session:
+        invoice_ids = queries.unsent_invoice_ids(session, created_before, limit=500)
+    for invoice_id in invoice_ids:
+        send_invoice.delay(invoice_id)
+
+
+@celery_app.task(**RETRY)
+def import_payments() -> None:
+    # The ERP allows one export at a time. The lock outlives task_time_limit, so it cannot expire mid-task.
+    lock = redis_client.lock("invoices:lock:import-payments", timeout=600)
+    if not lock.acquire(blocking=False):
+        return
+    try:
+        numbers = erp.fetch_paid_numbers()
+        with SessionLocal() as session:
+            queries.mark_paid(session, numbers)
+            session.commit()
+    finally:
+        lock.release()
+```
+
+```python
+# invoices/delivery.py
+import logging
+from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session
+
+from invoices import erp, queries
+
+logger = logging.getLogger(__name__)
+
+
+def send_invoice(session: Session, invoice_id: int) -> None:
+    """Safe to run twice: a sent or locked invoice is skipped, and the ERP drops a repeated number."""
+    invoice = queries.lock_unsent_invoice(session, invoice_id)
+    if invoice is None:
+        return
+    erp.post_invoice(invoice)
+    invoice.sent_at = datetime.now(timezone.utc)
+    session.commit()
+    logger.info("invoice sent", extra={"invoice_id": invoice_id})
+```
+
+- Tasks take ids, never objects: the row may change before the task runs.
+- Assume every task runs twice and that any message can get lost. The row lock and the idempotency key cover the first, `requeue_unsent_invoices` the second.
+- Retry only errors that can pass by themselves, with backoff and a limit. A 4xx answer fails at once and stays visible.
+- Tasks are thin; the logic is a plain function that a test calls without Celery.
+- Exactly one replica runs `celery beat`.
+
+## Redis
+
+```python
+# invoices/redis_client.py
+from redis import Redis
+
+from invoices.settings import settings
+
+redis_client = Redis.from_url(
+    settings.redis_url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2
+)
+```
+
+```python
+# invoices/totals.py
+from datetime import datetime
+from decimal import Decimal
+
+from redis import Redis
+from sqlalchemy.orm import Session
+
+from invoices import queries
+
+
+def cached_total(session: Session, redis: Redis, start: datetime, end: datetime) -> Decimal:
+    # Measured: 1.8 s for a year of invoices, asked for on every dashboard refresh.
+    key = f"invoices:total:{start.isoformat()}:{end.isoformat()}"
+    cached = redis.get(key)
+    if cached is not None:
+        return Decimal(cached)
+    total = queries.total_amount(session, start, end)
+    redis.set(key, str(total), ex=300)
+    return total
+```
+
+The key starts with the app name, contains every input and has a TTL. The comment names the measurement that justifies the cache.
+
+## Tests
+
+```python
+# tests/conftest.py
+from collections.abc import Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from invoices.db import engine, get_session
+from invoices.main import app
+
+
+@pytest.fixture
+def session() -> Iterator[Session]:
+    """A session on real PostgreSQL; commits inside the test are rolled back at the end."""
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        with Session(connection, join_transaction_mode="create_savepoint", expire_on_commit=False) as session:
+            yield session
+        transaction.rollback()
+
+
+@pytest.fixture
+def client(session: Session) -> Iterator[TestClient]:
+    app.dependency_overrides[get_session] = lambda: session
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+```
+
+```python
+# tests/test_invoices.py
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from invoices import delivery, erp, tasks
+from invoices.models import Customer, Invoice
+
+
+@pytest.fixture
+def customer(session: Session) -> Customer:
+    customer = Customer(name="ACME")
+    session.add(customer)
+    session.commit()
+    return customer
+
+
+def test_second_invoice_with_the_same_number_is_rejected(
+    client: TestClient, customer: Customer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queued: list[int] = []
+    monkeypatch.setattr(tasks.send_invoice, "delay", queued.append)
+    payload = {"number": "FV/1", "customer_id": customer.id, "amount": "10.00"}
+
+    first = client.post("/invoices", json=payload)
+    second = client.post("/invoices", json=payload)
+
+    assert (first.status_code, second.status_code) == (201, 409)
+    assert queued == [first.json()["id"]]
+
+
+def test_invoice_is_sent_once(session: Session, customer: Customer, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[str] = []
+    monkeypatch.setattr(erp, "post_invoice", lambda invoice: sent.append(invoice.number))
+    invoice = Invoice(number="FV/2", customer_id=customer.id, amount=10)
+    session.add(invoice)
+    session.commit()
+
+    delivery.send_invoice(session, invoice.id)
+    delivery.send_invoice(session, invoice.id)
+
+    assert sent == ["FV/2"]
+```
+
+Each test names one behavior and would fail if that behavior broke. Only the ERP and the queue are replaced; the database is real.
 '''
 
 FILES[".ai/config.ini"] = r'''
@@ -1043,6 +1599,25 @@ CODEX_HOOKS = r'''
 
 SKILLS = {}
 
+SKILLS["implement"] = r'''
+---
+name: implement
+description: Implement a feature or fix a bug with the smallest readable change. States the task, finds code to reuse, plans the files and size, writes the code, runs the gate and removes what the task did not need. Use for any code change that is more than a few lines, except tasks of a refactor plan.
+---
+
+# Implement
+
+Work in this order. Most bad code comes from starting at step 4.
+
+1. **Understand.** Restate the task in at most 5 lines: what changes for the user or caller, how we will see that it works, and what is out of scope. If a requirement is missing and the answer would change the design, ask now, all questions in one message. For a bug, find the cause first and show the line that proves it; do not fix a symptom.
+2. **Look.** Read `docs/ai/rules.md`, `docs/ai/project.md` and the code you will change, including its callers (`git grep`). Search for code that already does part of the job. Name the file whose shape you will copy: the reference code in `project.md`, or else the matching part of `docs/ai/examples.md`.
+3. **Plan** in at most 10 lines: files to change, new functions with their signatures, what you reuse, estimated changed lines, the test. Compare it with a simpler way and take the simpler one if it meets the task. If the plan needs a new table, dependency, setting, shared module or a change in another repository, or more than 3 files or 80 lines, show it and wait for approval. If it is over 400 lines, propose how to split it.
+4. **Write** what the plan says. For a bug, write the failing test first. If the plan turns out to be wrong, stop and say so; do not work around it.
+5. **Check.** Answer for the changed code: what happens with two replicas, with the same request or task twice, and when PostgreSQL, Redis or the external system is down? Fix only what can really happen. Then run `python3 scripts/ai_check.py check`.
+6. **Cut.** Read your own `git diff` as a strict reviewer and delete everything the task did not need: extra parameters, guards, comments, wrappers with one caller, unrelated edits. Run the gate again.
+7. **Report** in at most 8 lines: what changed and where, changed lines against the plan, the tests you ran, and anything a person must decide or do, such as a migration in another repository.
+'''
+
 SKILLS["refactor-plan"] = r'''
 ---
 name: refactor-plan
@@ -1056,7 +1631,7 @@ You are the senior engineer who plans a refactor. Weaker models will execute it 
 ## Steps
 
 1. **Scope.** The user names it; if not, ask. If a plan for it exists, only detail its next one or two outline sections with fresh measurements; leave finished sections alone.
-2. **Read** `AGENTS.md`, `docs/ai/rules.md` and `docs/ai/project.md`. If `project.md` names no reference code yet, this plan creates it: `Executor: strong`, and the last section fills that table.
+2. **Read** `AGENTS.md`, `docs/ai/rules.md` and `docs/ai/project.md`. If `project.md` names no reference code yet, this plan creates it: `Executor: strong`, and the last section fills that table and deletes `docs/ai/examples.md`. Until then the target shape follows `docs/ai/examples.md`.
 3. **Ask** in one message, then wait: What is hardest to read here? Which behavior must not change, even if it looks wrong? What is out of scope? If nobody can answer, write your assumptions under `## Assumptions`.
 4. **Measure:** `python3 scripts/ai_check.py report <scope>`, and run the scope's tests. If they fail, stop and tell the user.
 5. **Diagnose.** Read the hotspot files completely. Look for, in this order: dead code; duplication; layers, base classes and wrappers with one implementation; functions over the limits; defensive noise; imports across apps; breaks of the MicroK8s rules; queries in loops and blocking calls in `async def`. Prove each finding with a number or a `git grep`. Skip cosmetic work.
